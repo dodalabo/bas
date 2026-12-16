@@ -1,0 +1,4 @@
+include README.en.md CHANGELOG.md CONTRIBUTING.md SECURITY.md
+recursive-include samples *.csv *.json *.html *.png
+recursive-include tests *.py
+recursive-include docs *.md

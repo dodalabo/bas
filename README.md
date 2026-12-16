@@ -1,183 +1,99 @@
-# 쇼핑몰 상품·옵션 CSV 업로드 전 검수 (SKU Checker)
+# SKU Checker
 
-상품 CSV 1개와 옵션 CSV 1개(합계 200행 기준)를 넣으면, 쇼핑몰에 업로드하기 **직전에 걸리는 오류**를 찾아
-HTML 리포트로 정리해 주는 도구입니다. 파이썬 표준 라이브러리만 쓰므로 설치할 패키지가 없습니다.
+쇼핑몰에 상품과 옵션을 올리기 전에 CSV를 검사하는 **한국어 오픈소스 도구**입니다. 중복된 상품코드, 판매가보다 높은 할인가, 상품과 연결되지 않는 옵션을 찾아 파일명·행 번호·수정 방법을 보여 줍니다.
 
-> 이 저장소는 크몽에서 판매 중인 「쇼핑몰 상품 업로드 전 SKU·옵션 CSV 검수」 서비스의 **작동 예시**입니다.
-> 실제 검수 의뢰와 리포트 납품은 크몽 주문으로 진행합니다. 여기 있는 샘플은 모두 가상의 상품 데이터입니다.
+[English](README.en.md) · [검사 규칙과 열 매핑](docs/reference.md) · [변경 이력](CHANGELOG.md) · [기여 방법](CONTRIBUTING.md) · [MIT License](LICENSE)
 
----
+- Python 3.8 이상에서 스크립트 하나로 실행합니다. 실행에 필요한 외부 패키지가 없습니다.
+- CSV는 내 컴퓨터에서 읽습니다. 검수 중 데이터를 전송하거나 쇼핑몰에 접속하지 않습니다.
+- HTML에서 SKU를 검색하고 등급별로 좁혀 볼 수 있습니다. 자동화에는 JSON과 종료 코드를 사용하세요.
 
-## 30초 만에 돌려 보기
+![상품 28행과 옵션 38행을 검사한 예시. 검색창 아래에 중복 SKU와 할인가 오류의 위치, 권장 조치가 표시됩니다.](samples/preview.png)
 
-```bash
-git clone https://github.com/bastras/bas.git
+## 처음 실행하기
+
+[소스 ZIP](https://github.com/dodalabo/bas/archive/refs/heads/main.zip)을 풀고 `sku_checker.py`가 있는 폴더에서 터미널을 엽니다. Git을 쓴다면 다음 명령으로 시작하세요.
+
+```sh
+git clone https://github.com/dodalabo/bas.git
 cd bas
-python3 sku_checker.py --products samples/products_sample.csv --options samples/options_sample.csv --out report.html
 ```
 
-- 콘솔에 요약이 찍히고, `report.html`이 만들어집니다.
-- 미리 만들어 둔 결과를 바로 보려면 **[samples/report_sample.html](samples/report_sample.html)** 을 열어 보세요.
-  (GitHub 화면에서는 HTML이 소스로 보입니다. 파일을 내려받아 브라우저로 열면 리포트가 그대로 보입니다.)
-- 요구 사항: Python 3.8 이상. `pip install` 없음.
+아래 명령의 `python`은 설치 환경에 따라 Windows에서 `py`, macOS·Linux에서 `python3`로 바꿔도 됩니다.
 
-실행 결과(샘플):
+### 1. 정상 예제로 시작하기
 
-```
- SKU·옵션 CSV 검수 결과 — 수정 필요 (업로드 보류)
- 상품: products_sample.csv (28행, UTF-8 (BOM))
- 옵션: options_sample.csv (38행, UTF-8)
- 합계: 심각 13 · 경고 12 · 참고 3  (총 28건 / 66행)
+```sh
+python sku_checker.py --products samples/clean/products.csv --options samples/clean/options.csv
 ```
 
-샘플 데이터에는 일부러 오류를 심어 두었습니다. 그래서 이 실행은 종료 코드 1로 끝납니다(아래 `--fail-on` 참고).
+상품 2행과 옵션 3행이 모두 통과합니다. 새로 만들어진 `report.html`을 브라우저에서 열어 보세요.
 
----
+### 2. 오류가 있는 예제에서 수정할 행 찾기
 
-## 검사 항목
+```sh
+python sku_checker.py --products samples/products_sample.csv --options samples/options_sample.csv --out reports/check.html --json reports/check.json
+```
 
-| ID | 항목 | 기본 심각도 | 설명 |
-| --- | --- | --- | --- |
-| HDR-01 | 필수 컬럼 존재 | 심각 | 상품코드·상품명·판매가 등 필수 컬럼이 없으면 검수 자체가 불가능 |
-| HDR-02 | 헤더 이상 | 경고 | 헤더 이름 중복, 앞뒤 공백, 빈 헤더 |
-| ENC-01 | 인코딩 | 경고 | BOM, CP949(EUC-KR) 저장, 깨진 문자, 섞인 줄바꿈 |
-| ROW-01 | 빈 파일·행 수 | 심각 | 헤더만 있고 데이터 행이 없는 파일 |
-| ROW-02 | 행 수 기준 초과 | 경고 | 상품+옵션 합계가 기준(기본 200행)을 넘음 |
-| SKU-01 | SKU 누락 | 심각 | 상품코드가 비어 있는 행 |
-| SKU-02 | SKU 중복 | 심각 | 같은 상품코드가 두 번 이상 (대소문자·공백만 다른 경우도 포함) |
-| SKU-03 | SKU 형식 | 경고 | 내부 공백, URL에서 깨지는 특수문자, 40자 초과 |
-| TXT-01 | 문자 정리 | 경고 | 앞뒤 공백, 전각 문자(Ａ), 제로폭 문자, NBSP, 연속 공백, 천 단위 쉼표 |
-| NAME-01 | 상품명 누락·중복 | 심각/경고 | 상품명이 비었거나(심각) 같은 이름이 반복(경고) |
-| NUM-01 | 숫자 형식 오류 | 심각 | `재고있음`, `2만9천원`, `１２９００`처럼 숫자로 읽히지 않는 값 |
-| NUM-02 | 할인가 > 판매가 | 심각 | 할인가가 판매가보다 큰 행 |
-| NUM-03 | 가격·재고 범위 | 심각 | 0원 이하 가격, 음수 재고, 빈 재고 |
-| OPT-01 | 고아 옵션 | 심각 | 상품 CSV에 없는 상품코드를 참조하는 옵션 행 |
-| OPT-02 | 옵션 없는 상품 | 경고 | 옵션 행이 하나도 없는 상품 |
-| OPT-03 | 옵션 조합 중복 | 심각 | 같은 상품에서 옵션 조합이 겹치는 행 |
-| OPT-04 | 옵션 값 공백 | 경고 | 옵션 값이 모두 비었거나, 같은 상품의 일부 행에서만 비어 있음 |
-| RUN-01 | 검사 범위 | 참고 | 상품·옵션 중 지정하지 않은 파일은 검사하지 않는다는 안내 |
+이 예제에는 오류를 넣어 두었습니다. **66행에서 심각 13건, 경고 12건, 참고 3건**이 나오고 종료 코드는 `1`입니다. `reports/check.html`에서 `MS-001`을 검색하면 상품코드 중복과 옵션 조합 중복을 함께 확인할 수 있습니다. 인쇄할 때는 전체 결과가 표시됩니다.
 
-심각도는 **심각(업로드 차단) / 경고(확인 권장) / 참고(정보)** 세 단계입니다.
-리포트 상단의 판정은 심각이 있으면 `수정 필요 (업로드 보류)`, 경고만 있으면 `확인 필요`, 둘 다 없으면 `통과`입니다.
+[샘플 HTML](samples/report_sample.html) · [샘플 JSON](samples/report_sample.json) · [상품 원본](samples/products_sample.csv) · [옵션 원본](samples/options_sample.csv)
 
----
+### 3. 내 파일 검사하기
 
-## 출력물
+`private` 폴더를 만들고 CSV를 넣으세요. 원본과 별도로 `reports` 폴더에 결과를 저장합니다. 두 폴더는 이 저장소의 Git 추적에서 기본 제외됩니다.
 
-| 출력 | 내용 |
+```sh
+python sku_checker.py --products private/products.csv --options private/options.csv --out reports/check.html
+```
+
+| 파일 | 필수 열 | 선택 열 |
+| --- | --- | --- |
+| 상품 | 상품코드, 상품명, 판매가 | 할인가, 재고수량, 카테고리 |
+| 옵션 | 상품코드, 옵션1 | 옵션2, 옵션3, 옵션가, 옵션재고 |
+
+상품과 옵션 중 하나만 넣어도 됩니다. 두 파일이 모두 유효해야 상품과 옵션을 서로 대조합니다. UTF-8, UTF-8 BOM, CP949를 읽고 쉼표·탭·세미콜론을 자동 판별합니다. 쉼표로 구분하는 CSV에서 `12,900`은 `"12,900"` 또는 `12900`으로 적으세요.
+
+**열 이름이 다른 경우** `--map products.price=공급판매가`처럼 지정하거나 [설정 예제](samples/shop.json)를 복사해 `--config private/shop.json`으로 불러오세요. [전체 열 이름과 검사 규칙](docs/reference.md)을 참고하세요.
+
+## 자동화와 설치
+
+```sh
+python sku_checker.py --products samples/clean/products.csv --options samples/clean/options.csv --no-html --json reports/check.json --fail-on warning
+```
+
+| 종료 코드 | 의미 |
 | --- | --- |
-| 콘솔 | 파일별 행 수·인코딩, 심각/경고/참고 건수, 문제 목록 한 줄씩 |
-| HTML (`--out`) | 요약 카드, 파일 요약, 검사 항목별 건수, 문제 상세 표(심각도·행·SKU·컬럼·내용·조치). 인쇄·PDF 저장 가능 |
-| JSON (`--json`) | 같은 내용을 기계가 읽는 형식으로. 이력 비교·자동화에 사용 |
+| `0` | 설정한 실패 기준 미만. `--fail-on never`를 썼으면 판정은 JSON에서 확인 |
+| `1` | 기본값 `critical`은 심각 항목이 있을 때, `warning`은 경고 이상일 때 반환 |
+| `2` | 명령 인자, 경로, 설정 또는 읽기·쓰기 오류. 기존 리포트를 이번 결과로 사용하지 마세요 |
 
-샘플 결과: **28건**(심각 13 · 경고 12 · 참고 3) — [HTML](samples/report_sample.html) · [JSON](samples/report_sample.json)
+`--max-rows 200`은 경고 기준입니다. 초과하더라도 행을 잘라내지 않습니다. `--show-info`는 참고 항목도 콘솔에 표시합니다. `--help`로 전체 옵션을 볼 수 있습니다.
 
-상품 샘플 CSV에는 엑셀에서 저장할 때 붙는 BOM을 일부러 남겨 두었습니다(인코딩 검사가 잡는 것을 보여 주기 위해).
+선택 사항으로 가상환경에서 다음 명령을 실행하면 `sku-checker` 명령이 설치됩니다. 소스 빌드에는 Python 3.9 이상과 빌드 도구 다운로드가 필요할 수 있습니다.
 
----
-
-## 컬럼 이름 맞추기
-
-기본값은 흔한 국내 쇼핑몰 업로드 양식입니다. 상품 CSV와 옵션 CSV를 각각 따로 맞춥니다.
-
-| 구분 | 키 | 기본 컬럼명 | 자동으로 알아보는 별칭(예) |
-| --- | --- | --- | --- |
-| 상품 | sku | `상품코드` | SKU, 상품번호, 품번, product_code |
-| 상품 | name | `상품명` | 상품 이름, title, goods_name |
-| 상품 | price | `판매가` | 판매가격, 정가, price, sale_price |
-| 상품 | discount_price | `할인가` | 할인가격, discount_price |
-| 상품 | stock | `재고수량` | 재고, stock, quantity |
-| 상품 | category | `카테고리` | 분류, category (선택) |
-| 옵션 | sku | `상품코드` | SKU, 상품번호, product_code |
-| 옵션 | option1~3 | `옵션1`~`옵션3` | 옵션명1, 옵션값1, option1 |
-| 옵션 | price_add | `옵션가` | 옵션추가금액, 추가금액, option_price (선택) |
-| 옵션 | stock | `옵션재고` | 재고, stock, quantity (선택) |
-
-컬럼명이 다르면 두 가지 방법으로 지정합니다.
-
-```bash
-# 1) 명령줄에서 바로
-python3 sku_checker.py --products p.csv --options o.csv \
-  --map products.sku=상품번호 --map products.name=상품명칭 --map products.price=정가
-
-# 2) 설정 파일로 (반복 작업에 편함)
-python3 sku_checker.py --products p.csv --options o.csv --config my-shop.json
+```sh
+python -m pip install .
+sku-checker --version
+sku-checker --selftest
 ```
 
-```json
-{
-  "columns": {
-    "products": { "sku": "상품번호", "name": "상품명칭", "price": "정가", "discount_price": "할인정가", "stock": "재고" },
-    "options": { "sku": "상품번호", "option1": "색상", "option2": "사이즈", "price_add": "추가금액", "stock": "재고" }
-  },
-  "max_rows": 200
-}
+Python 코드에서는 파일을 쓰지 않고 결과를 받을 수 있습니다.
+
+```python
+from sku_checker import analyze
+
+result = analyze("samples/clean/products.csv", "samples/clean/options.csv")
+print(result["status"], result["summary"])
+for issue in result["findings"]:
+    print(issue["file"], issue["row"], issue["check"], issue["hint"])
 ```
 
-필수는 상품의 `sku`·`name`·`price`, 옵션의 `sku`·`option1`입니다. 나머지는 없으면 해당 검사만 건너뜁니다.
+## 검사 범위와 데이터 보호
 
----
+- 옵션은 3단계까지 검사합니다. 특정 쇼핑몰의 카테고리·배송비·이미지 정책이나 실제 업로드 성공 여부는 확인하지 않습니다.
+- 열 수가 어긋난 행은 `ROW-03`으로 기록하고 건너뜁니다. 따옴표 오류 등으로 읽기가 중단되면 남은 행은 검사하지 못합니다. 구조를 수정한 뒤 다시 실행하세요.
+- 결과 파일은 같은 출력 경로로 재실행하면 교체됩니다. 리포트와 콘솔에는 SKU·상품명·파일명 등 원본 일부가 포함될 수 있습니다. 실제 자료는 공개 이슈에 올리지 마세요.
+- 전체 파일을 메모리에 올리므로 매우 큰 파일을 처리할 때는 메모리 사용량에 주의하세요.
 
-## 명령줄 옵션
-
-| 옵션 | 설명 |
-| --- | --- |
-| `--products PATH` | 상품 CSV |
-| `--options PATH` | 옵션 CSV (없으면 옵션 검사 생략) |
-| `--out PATH` | HTML 리포트 경로 (기본 `report.html`, `--out ""`이면 만들지 않음) |
-| `--json PATH` | JSON 리포트 경로 |
-| `--map SECTION.KEY=컬럼명` | 컬럼명 지정 (여러 번 사용 가능) |
-| `--config PATH` | 컬럼 매핑·행 기준이 담긴 JSON 설정 파일 |
-| `--max-rows N` | 행 수 기준 (기본 200) |
-| `--fail-on {critical,warning,never}` | 이 심각도 이상이면 종료 코드 1 (기본 `critical`) |
-| `--show-info` | 콘솔에 참고 항목까지 출력 |
-| `--selftest` | 내장 검사로 도구 자체를 검증 |
-
-`--fail-on critical` 덕분에 상품 CSV를 수정할 때마다 자동으로 검수하고, 문제가 있으면 실패로 멈추는 식으로
-CI나 배치에 붙일 수 있습니다.
-
-```bash
-python3 sku_checker.py --products products.csv --options options.csv \
-  --out report.html --json report.json --fail-on warning
-```
-
----
-
-## 자체 검증
-
-```bash
-python3 sku_checker.py --selftest          # 내장 검사 18개
-python3 -m unittest discover -s tests -v   # 단위 테스트 18개
-```
-
----
-
-## 폴더 구조
-
-```
-bas/
-├── sku_checker.py            # 검수 스크립트 (표준 라이브러리만)
-├── samples/
-│   ├── products_sample.csv   # 오류를 심어 둔 상품 샘플 28행
-│   ├── options_sample.csv    # 오류를 심어 둔 옵션 샘플 38행
-│   ├── report_sample.html    # 샘플로 실제 실행해 만든 리포트
-│   └── report_sample.json    # 같은 실행의 JSON 결과
-├── tests/
-│   └── test_sku_checker.py   # 단위 테스트
-├── LICENSE
-└── README.md
-```
-
----
-
-## 검사하지 않는 것 (한계)
-
-- 쇼핑몰별 정책(카테고리 코드 유효성, 이미지 규격, 배송비 템플릿 등)은 플랫폼마다 달라 다루지 않습니다.
-- 옵션은 3단계까지 봅니다.
-- 형식·정합성 검사이므로, 검수를 통과해도 실제 업로드 결과는 쇼핑몰 정책과 상품 정보에 따라 달라질 수 있습니다.
-
----
-
-## 라이선스
-
-MIT — [LICENSE](LICENSE)
+오류를 발견하셨다면 [기여 가이드](CONTRIBUTING.md)와 [보안 안내](SECURITY.md)를 확인해 주세요.

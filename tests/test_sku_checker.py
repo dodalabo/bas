@@ -3,7 +3,6 @@
 실행: python3 -m unittest discover -s tests -v
 """
 
-import importlib.util
 import json
 import sys
 import tempfile
@@ -26,9 +25,16 @@ CLEAN_PRODUCTS = "상품코드,상품명,판매가,할인가,재고수량\nSKU-1
 CLEAN_OPTIONS = "상품코드,옵션1,옵션가,옵션재고\nSKU-1,블랙,0,10\nSKU-1,화이트,1000,5\nSKU-2,기본,0,3\n"
 
 
-class AnalyzeTests(unittest.TestCase):
+class TempFilesTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = temp.name
+
+
+class AnalyzeTests(TempFilesTest):
     def analyze(self, products_text, options_text, products_encoding="utf-8", options_encoding="utf-8"):
-        tmp = tempfile.mkdtemp()
+        tmp = self.tmp
         p = write(tmp, "p.csv", products_text, products_encoding) if products_text is not None else None
         o = write(tmp, "o.csv", options_text, options_encoding) if options_text is not None else None
         return sku_checker.analyze(p, o)
@@ -110,8 +116,8 @@ class AnalyzeTests(unittest.TestCase):
         rows = "".join("SKU-%d,상품,1000\n" % i for i in range(3))
         options = "".join("SKU-%d,기본,0,1\n" % i for i in range(3))
         result = sku_checker.analyze(
-            write(tempfile.mkdtemp(), "p.csv", "상품코드,상품명,판매가\n" + rows),
-            write(tempfile.mkdtemp(), "o.csv", "상품코드,옵션1,옵션가,옵션재고\n" + options),
+            write(self.tmp, "p.csv", "상품코드,상품명,판매가\n" + rows),
+            write(self.tmp, "o.csv", "상품코드,옵션1,옵션가,옵션재고\n" + options),
             max_rows=4,
         )
         self.assertEqual(len(self.findings(result, "ROW-02", "warning")), 1)
@@ -122,7 +128,7 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_column_mapping_override(self):
         text = "item_code,item_name,item_price\nA-1,상품,1000\n"
-        tmp = tempfile.mkdtemp()
+        tmp = self.tmp
         p = write(tmp, "p.csv", text)
         o = write(tmp, "o.csv", "item_code,opt1\nA-1,기본\n")
         result = sku_checker.analyze(
@@ -137,9 +143,9 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(sku_checker.selftest(), 0)
 
 
-class CliTests(unittest.TestCase):
+class CliTests(TempFilesTest):
     def test_cli_writes_html_and_json(self):
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.tmp)
         p = write(str(tmp), "p.csv", CLEAN_PRODUCTS)
         o = write(str(tmp), "o.csv", CLEAN_OPTIONS)
         html_path = tmp / "out" / "report.html"
@@ -155,7 +161,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(data["tool"], "sku_checker")
 
     def test_cli_fail_on_critical(self):
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.tmp)
         p = write(str(tmp), "p.csv", "상품코드,상품명,판매가\nSKU-1,상품,0\n")
         o = write(str(tmp), "o.csv", "상품코드,옵션1\nSKU-1,기본\n")
         code = sku_checker.main(["--products", p, "--options", o, "--out", ""])

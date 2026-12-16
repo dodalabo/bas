@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dodalab-sku-checker"
+dynamic = ["version"]
+description = "Offline product and option CSV validation for Korean e-commerce catalogs"
+requires-python = ">=3.8"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["sku", "csv", "korean", "ecommerce", "validation"]
+dependencies = []
+
+[project.scripts]
+sku-checker = "sku_checker:main"
+
+[project.urls]
+Source = "https://github.com/dodalabo/bas"
+Issues = "https://github.com/dodalabo/bas/issues"
+Changelog = "https://github.com/dodalabo/bas/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+py-modules = ["sku_checker"]
+
+[tool.setuptools.dynamic]
+version = {attr = "sku_checker.VERSION"}

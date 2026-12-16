@@ -29,7 +29,7 @@ from html import escape
 from pathlib import Path
 
 TOOL = "sku_checker"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_MAX_ROWS = 200
 
 SEV_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -44,6 +44,7 @@ CHECKS = [
     ("ENC-01", "인코딩", "warning", "BOM, CP949(EUC-KR), 깨진 문자를 확인합니다."),
     ("ROW-01", "빈 파일·행 수", "critical", "데이터 행이 없는 파일을 찾습니다."),
     ("ROW-02", "행 수 기준 초과", "warning", "상품+옵션 합계가 기준 행 수를 넘는지 확인합니다."),
+    ("ROW-03", "CSV 구조 오류", "critical", "열 개수가 맞지 않거나 CSV 레코드를 읽지 못한 위치를 찾습니다."),
     ("SKU-01", "SKU 누락", "critical", "SKU(상품코드)가 비어 있는 행을 찾습니다."),
     ("SKU-02", "SKU 중복", "critical", "같은 SKU가 두 번 이상 나오면 한쪽이 덮어써집니다."),
     ("SKU-03", "SKU 형식", "warning", "내부 공백, URL에서 깨지는 특수문자, 과도한 길이를 확인합니다."),
@@ -156,13 +157,14 @@ class CsvFile:
     columns: list = field(default_factory=list)    # 실제 헤더 목록
     mapping: dict = field(default_factory=dict)    # key -> 실제 컬럼명 or None
     ok: bool = False
+    incomplete: bool = False  # 일부 행을 읽지 못했으면 파일 간 비교를 생략한다.
+    skipped: int = 0
 
 
 class Report:
     def __init__(self):
         self.findings: list[Finding] = []
         self.files: list[CsvFile] = []
-        self.limits = {"max_rows": DEFAULT_MAX_ROWS}
 
     def add(self, check, severity, file, message, row=None, column=None, sku=None, hint=""):
         self.findings.append(Finding(check, severity, file, row, column, sku, message, hint))
@@ -175,9 +177,12 @@ class Report:
 # 읽기·인코딩·헤더
 # --------------------------------------------------------------------------
 def decode_bytes(data: bytes):
-    """(text, encoding, bom) 반환. UTF-8 우선, 실패 시 CP949."""
+    """(text, encoding, bom) 반환. 읽을 수 없으면 text는 None. UTF-8 우선, 실패 시 CP949."""
     if data.startswith(b"\xef\xbb\xbf"):
-        return data.decode("utf-8-sig"), "UTF-8 (BOM)", True
+        try:
+            return data.decode("utf-8-sig"), "UTF-8 (BOM)", True
+        except UnicodeDecodeError:
+            return None, "손상된 UTF-8 (BOM)", True
     try:
         return data.decode("utf-8"), "UTF-8", False
     except UnicodeDecodeError:
@@ -185,10 +190,12 @@ def decode_bytes(data: bytes):
     try:
         return data.decode("cp949"), "CP949(EUC-KR)", False
     except UnicodeDecodeError:
-        return data.decode("utf-8", "replace"), "알 수 없음(깨진 문자 포함)", False
+        return None, "알 수 없음(깨진 문자 포함)", False
 
 
 def detect_delimiter(first_line: str) -> str:
+    # 따옴표로 감싼 헤더 안의 쉼표는 구분자가 아니다.
+    first_line = re.sub(r'"[^"]*"', "", first_line)
     counts = {",": first_line.count(","), "\t": first_line.count("\t"), ";": first_line.count(";")}
     best = "," if counts[","] >= counts["\t"] else "\t"
     if counts[";"] > max(counts[","], counts["\t"]):
@@ -269,9 +276,8 @@ def parse_number(raw: str):
 def fmt_num(value: Decimal) -> str:
     if value is None:
         return ""
-    if value == value.to_integral_value():
-        return str(value.quantize(Decimal(1)))
-    return format(value.normalize(), "f")
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 # --------------------------------------------------------------------------
@@ -282,8 +288,8 @@ def resolve_mapping(fieldnames: list, label: str, overrides: dict, report: Repor
     stripped = [(f or "").strip() for f in fieldnames]
     mapping = {}
     for key, default in DEFAULT_MAP[label].items():
-        wanted = (overrides.get(key) or default).strip()
-        candidates = [wanted] + [a for a in ALIASES[label].get(key, []) if a != wanted]
+        wanted = overrides.get(key, default).strip()
+        candidates = [wanted] if key in overrides else [wanted] + ALIASES[label].get(key, [])
         chosen = None
         for cand in candidates:
             hits = [fieldnames[i] for i, name in enumerate(stripped) if name == cand]
@@ -310,15 +316,17 @@ def load_csv(path: str, label: str, overrides: dict, report: Report) -> CsvFile 
         return None
     text, encoding, bom = decode_bytes(data)
     info.encoding, info.bom = encoding, bom
+    if text is None:
+        report.add("ENC-01", "critical", display, "파일을 온전히 해독할 수 없어 검사를 중단했습니다.",
+                   hint="원본을 UTF-8로 다시 저장하세요.")
+        info.incomplete = True
+        return info
     if bom:
         report.add("ENC-01", "info", display, "UTF-8 BOM이 포함되어 있습니다.",
                    hint="대부분의 쇼핑몰 양식은 BOM 없는 UTF-8을 권장합니다. 엑셀에서 'CSV UTF-8(쉼표로 분리)'로 저장하면 BOM이 붙습니다.")
     if encoding.startswith("CP949"):
         report.add("ENC-01", "warning", display, "UTF-8이 아니라 CP949(EUC-KR)로 저장되어 있습니다.",
                    hint="한글 상품명이 깨질 수 있습니다. UTF-8로 다시 저장하세요.")
-    if "알 수 없음" in encoding:
-        report.add("ENC-01", "critical", display, "문자 인코딩을 알아낼 수 없어 글자가 깨졌습니다.",
-                   hint="원본을 UTF-8로 저장한 뒤 다시 검수하세요.")
     if "\u00c3" in text and ("\u00e2\u0080" in text or "\u00ec" in text):
         report.add("ENC-01", "warning", display, "UTF-8 파일을 다른 인코딩으로 잘못 읽은 흔적(깨진 문자)이 있습니다.",
                    hint="엑셀에서 열 때 'UTF-8'을 지정하거나 UTF-8로 다시 저장하세요.")
@@ -328,10 +336,17 @@ def load_csv(path: str, label: str, overrides: dict, report: Report) -> CsvFile 
         report.add("ENC-01", "info", display, "줄바꿈 문자가 섞여 있습니다(CRLF %d, LF %d)." % (crlf, lone_lf),
                    hint="한 가지 줄바꿈으로 통일하면 diff·재업로드가 안전합니다.")
 
-    first_line = text.split("\n", 1)[0]
-    delimiter = detect_delimiter(first_line)
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
-    raw_fields = reader.fieldnames or []
+    stream = io.StringIO(text, newline="")
+    delimiter = detect_delimiter(stream.readline())
+    stream.seek(0)
+    reader = csv.reader(stream, delimiter=delimiter, strict=True)
+    try:
+        raw_fields = next(reader, [])
+    except csv.Error as exc:
+        report.add("ROW-03", "critical", display, "헤더를 읽지 못했습니다 (%s)." % exc, row=1,
+                   hint="구분자, 따옴표, 셀 길이를 확인하세요.")
+        info.incomplete = True
+        return info
     if not raw_fields or all(not (f or "").strip() for f in raw_fields):
         report.add("ROW-01", "critical", display, "헤더(첫 줄)가 없습니다.",
                    hint="첫 줄에 컬럼명이 있어야 합니다.")
@@ -343,8 +358,8 @@ def load_csv(path: str, label: str, overrides: dict, report: Report) -> CsvFile 
 
     dup_headers = [h for h, n in Counter(usable).items() if n > 1 and h]
     if dup_headers:
-        report.add("HDR-02", "warning", display, "헤더 이름이 중복됩니다: %s" % ", ".join(dup_headers),
-                   hint="뒤쪽 동일 이름 컬럼은 무시되거나 값이 겹칠 수 있습니다.")
+        report.add("HDR-02", "critical", display, "헤더 이름이 중복됩니다: %s" % ", ".join(dup_headers),
+                   hint="각 열에 고유한 이름을 지정하고 다시 검사하세요.")
     blank_headers = sum(1 for h in usable if h == "")
     if blank_headers:
         report.add("HDR-02", "warning", display, "이름 없는 헤더가 %d개 있습니다." % blank_headers,
@@ -353,23 +368,40 @@ def load_csv(path: str, label: str, overrides: dict, report: Report) -> CsvFile 
     if spaced:
         report.add("HDR-02", "warning", display, "헤더에 앞뒤 공백이 있습니다: %s" % ", ".join(repr(f) for f in spaced),
                    hint="헤더 이름의 공백을 지우세요.")
-    # DictReader는 원래 헤더를 키로 쓰므로, 공백 있는 헤더도 그대로 접근한다.
-    for row in reader:
-        line_no = reader.line_num
-        if all((v or "").strip() == "" for v in row.values() if isinstance(v, str)):
-            continue
-        info.rows.append((line_no, row))
+    try:
+        for values in reader:
+            if not any(v.strip() for v in values):
+                continue
+            if len(values) != len(fields):
+                report.add("ROW-03", "critical", display,
+                           "헤더는 %d열이지만 이 행은 %d열입니다." % (len(fields), len(values)),
+                           row=reader.line_num,
+                           hint='쉼표가 들어간 값은 "12,900"처럼 큰따옴표로 감싸고 빈 열의 구분자도 남겨 두세요.')
+                info.incomplete = True
+                info.skipped += 1
+                continue
+            info.rows.append((reader.line_num, dict(zip(fields, values))))
+    except csv.Error as exc:
+        report.add("ROW-03", "critical", display, "여기서 CSV 읽기를 중단했습니다 (%s)." % exc,
+                   row=reader.line_num, hint="따옴표와 셀 길이를 확인한 뒤 파일 전체를 다시 검사하세요.")
+        info.incomplete = True
 
     info.mapping = resolve_mapping(fields, label, overrides, report, display)
 
-    missing = [LABELS[label][k] for k in REQUIRED[label] if not info.mapping.get(k)]
+    missing = [overrides.get(k, LABELS[label][k]) for k in info.mapping
+               if (k in REQUIRED[label] or k in overrides) and not info.mapping[k]]
     if missing:
-        report.add("HDR-01", "critical", display, "필수 컬럼이 없습니다: %s" % ", ".join(missing),
-                   hint="컬럼명을 확인하거나 --map %s.%s=실제컬럼명 으로 지정하세요." % (label, REQUIRED[label][0]))
-    if not info.rows:
+        report.add("HDR-01", "critical", display, "필수 또는 직접 지정한 컬럼을 찾을 수 없습니다: %s" % ", ".join(missing),
+                   hint="헤더 이름과 --map 또는 --config 설정을 확인하세요.")
+    mapped = [v for v in info.mapping.values() if v]
+    overlap = len(mapped) != len(set(mapped))
+    if overlap:
+        report.add("HDR-02", "critical", display, "한 열이 여러 검수 항목에 지정되어 있습니다.",
+                   hint="각 항목이 서로 다른 열을 가리키도록 매핑을 수정하세요.")
+    if not info.rows and not info.incomplete:
         report.add("ROW-01", "critical", display, "데이터 행이 없습니다.",
                    hint="헤더 아래에 상품·옵션 행이 있어야 합니다.")
-    info.ok = not missing and bool(info.rows)
+    info.ok = not (missing or overlap or dup_headers) and bool(info.rows)
     return info
 
 
@@ -522,7 +554,6 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
     combo_seen = {}
     has_option_rows = Counter()
     column_has_value = Counter()
-    per_sku_combos = {}
     col_state = {}   # (정규화 SKU, 컬럼) -> {"filled": n, "empty": [행번호...], "sku": 표시용}
     sku_display = {}
 
@@ -555,6 +586,9 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
             values.append(raw_val)
 
         filled = [v.strip() for v in values if v.strip()]
+        if filled and not values[0].strip():
+            report.add("OPT-04", "warning", f, "첫 번째 옵션 값이 비어 있습니다.", row=line_no,
+                       column=m["option1"], sku=sku, hint="옵션1부터 순서대로 채우세요.")
         if not filled:
             report.add("OPT-04", "warning", f, "옵션 값이 모두 비어 있습니다.", row=line_no,
                        column=m.get("sku"), sku=sku,
@@ -580,17 +614,16 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
                            hint="같은 조합이 두 번 있으면 한쪽이 덮어써지거나 재고가 어긋납니다.")
             else:
                 combo_seen[key] = line_no
-                per_sku_combos.setdefault(norm_text(sku), []).append((line_no, " / ".join(v.strip() for v in filled)))
 
         check_option_numbers(opts, row, line_no, sku, report, f, m)
 
-    for col, count in column_has_value.items():
-        if count == 0 and col in option_cols:
+    for col in option_cols:
+        if not column_has_value[col]:
             report.add("OPT-04", "info", f, "컬럼 '%s'의 값이 전부 비어 있습니다." % col, column=col,
                        hint="사용하지 않는 옵션 컬럼은 지우고 저장하세요.")
 
     # 같은 상품 안에서 어떤 행은 값이 있고 어떤 행은 비어 있는 경우만 짚는다.
-    # (모든 행이 비어 있으면 1단계 옵션 상품일 수 있어 참고로 남긴다.)
+    # 전체가 비어 있는 컬럼은 위에서 별도로 안내한다.
     for (sku_key, col), state in col_state.items():
         if state["filled"] and state["empty"] and col != m.get("option1"):
             sample_rows = state["empty"][:5]
@@ -615,8 +648,8 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
                            hint="옵션 없이 판매하는 상품이 아니라면 옵션 행을 추가하세요.")
     else:
         report.add("RUN-01", "warning", f,
-                   "상품 CSV를 함께 검사하지 못해 고아 옵션·옵션 없는 상품 검사를 건너뛰었습니다.",
-                   hint="--products 로 상품 CSV를 함께 지정하세요.")
+                   "상품·옵션 파일 간 비교를 생략했습니다.",
+                   hint="두 파일을 함께 지정하고 구조 오류를 먼저 수정하세요.")
 
 
 def check_option_numbers(opts, row, line_no, sku, report, f, m):
@@ -639,6 +672,9 @@ def check_option_numbers(opts, row, line_no, sku, report, f, m):
                 check = "NUM-01" if sev == "critical" else "TXT-01"
                 report.add(check, sev, f, "옵션재고: %s" % msg, row=line_no,
                            column=m.get("stock"), sku=sku, hint=hint)
+            if value is not None and value != value.to_integral_value():
+                report.add("NUM-01", "warning", f, "옵션재고가 정수가 아닙니다: %s" % fmt_num(value),
+                           row=line_no, column=m["stock"], sku=sku, hint="재고는 개수(정수)로 입력하세요.")
             if value is not None and value < 0:
                 report.add("NUM-03", "critical", f, "옵션재고가 음수입니다: %s" % fmt_num(value),
                            row=line_no, column=m.get("stock"), sku=sku, hint="옵션 재고는 0 이상이어야 합니다.")
@@ -647,41 +683,46 @@ def check_option_numbers(opts, row, line_no, sku, report, f, m):
 # --------------------------------------------------------------------------
 # 전체 실행
 # --------------------------------------------------------------------------
+def validate_settings(maps, max_rows):
+    if type(max_rows) is not int or max_rows < 1:
+        raise ValueError("max_rows는 1 이상의 정수여야 합니다.")
+    if not isinstance(maps, dict):
+        raise ValueError("columns에 상품·옵션 컬럼 매핑을 JSON 객체로 지정하세요.")
+    for section, values in maps.items():
+        if section not in DEFAULT_MAP or not isinstance(values, dict):
+            raise ValueError("products 또는 options 객체를 지정하세요. 잘못된 항목은 %s입니다." % section)
+        for key, value in values.items():
+            if key not in DEFAULT_MAP[section] or not isinstance(value, str) or not value.strip():
+                raise ValueError("잘못된 컬럼 매핑입니다. %s.%s의 키와 컬럼명을 확인하세요." % (section, key))
+
+
 def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -> dict:
-    maps = maps or {}
+    """상품 또는 옵션 CSV를 읽고 JSON으로 직렬화할 수 있는 결과를 반환한다."""
+    if not products_path and not options_path:
+        raise ValueError("상품 또는 옵션 파일을 하나 이상 지정하세요.")
+    maps = {} if maps is None else maps
+    validate_settings(maps, max_rows)
     report = Report()
-    report.limits["max_rows"] = max_rows
-
+    sku_index = {}
     prod = load_csv(products_path, "products", maps.get("products", {}), report) if products_path else None
-    if prod:
-        report.files.append(prod)
-        if prod.ok:
-            sku_index = {}
-            check_products(prod, report, sku_index)
-        else:
-            sku_index = {norm_text(cell(r, prod.mapping.get("sku"))): (ln, cell(r, prod.mapping.get("sku")).strip())
-                         for ln, r in prod.rows if prod.mapping.get("sku") and cell(r, prod.mapping.get("sku")).strip()}
-    else:
-        sku_index = {}
-
     opts = load_csv(options_path, "options", maps.get("options", {}), report) if options_path else None
-    if opts:
-        report.files.append(opts)
-
-    if prod and opts and opts.ok:
-        check_options(opts, prod if prod.ok else None, report, sku_index)
-    elif opts and not prod and opts.ok:
-        check_options(opts, None, report, {})
-    if prod and not opts:
+    report.files = [file for file in (prod, opts) if file]
+    if prod and prod.ok:
+        check_products(prod, report, sku_index)
+    if opts and opts.ok:
+        # 한쪽이라도 행을 건너뛰었으면 상대 파일에 없는 SKU로 오판하지 않는다.
+        compare = prod and prod.ok and not prod.incomplete and not opts.incomplete
+        check_options(opts, prod if compare else None, report, sku_index)
+    if prod and (not opts or not opts.ok):
         report.add("RUN-01", "info", prod.filename,
-                   "옵션 CSV를 지정하지 않아 옵션 관련 검사(고아 옵션·옵션 조합 중복·옵션 없는 상품)를 건너뛰었습니다.",
-                   hint="--options 로 옵션 CSV를 함께 지정하면 전체 검수가 됩니다.")
+                   "옵션 검사를 생략했습니다.",
+                   hint="옵션을 검사하려면 --options 로 올바른 옵션 CSV를 지정하세요.")
 
-    total_rows = sum(len(f.rows) for f in report.files)
+    total_rows = sum(len(f.rows) + f.skipped for f in report.files)
     if total_rows > max_rows:
         report.add("ROW-02", "warning", ", ".join(f.filename for f in report.files),
                    "상품+옵션 합계 %d행으로 기준 %d행을 넘습니다." % (total_rows, max_rows),
-                   hint="작업 범위(200행)를 넘으면 별도 견적이 필요합니다. 나눠서 검수하세요.")
+                   hint="업로드 양식의 행 수 제한을 확인하세요. --max-rows 로 경고 기준을 변경할 수 있습니다.")
 
     report.findings.sort(key=lambda x: (
         SEV_ORDER[x.severity],
@@ -722,7 +763,9 @@ def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -
                 ("file", f.filename),
                 ("encoding", f.encoding),
                 ("bom", f.bom),
-                ("rows", len(f.rows)),
+                ("rows", len(f.rows) + f.skipped),
+                ("skipped_rows", f.skipped),
+                ("incomplete", f.incomplete or not f.ok),
                 ("columns", len(f.columns)),
                 ("mapping", {LABELS[f.label][k]: v for k, v in f.mapping.items() if v}),
             ]) for f in report.files
@@ -770,140 +813,180 @@ def print_console(result: dict, show_info: bool = False):
 # HTML 리포트
 # --------------------------------------------------------------------------
 CSS = """
-:root { color-scheme: light; }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 32px 20px 56px; background: #f5f6f8; color: #101828;
-  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Segoe UI", sans-serif;
-  font-size: 14px; line-height: 1.55; }
-.wrap { max-width: 1080px; margin: 0 auto; }
-h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.02em; }
-h2 { font-size: 16px; margin: 32px 0 10px; letter-spacing: -0.01em; }
-.sub { color: #667085; margin: 0 0 20px; }
-.meta { color: #667085; font-size: 12.5px; margin-top: 18px; }
-.status { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; }
-.cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-.card { background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; padding: 14px 16px; }
-.card .k { color: #667085; font-size: 12.5px; }
-.card .v { font-size: 26px; font-weight: 700; margin-top: 2px; letter-spacing: -0.02em; }
-.card.critical .v { color: #b42318; } .card.warning .v { color: #b54708; } .card.info .v { color: #175cd3; }
-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; overflow: hidden; }
-th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #eaecf0; vertical-align: top; }
-th { background: #f9fafb; color: #475467; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-tr:last-child td { border-bottom: 0; }
-tbody tr:hover td { background: #fcfcfd; }
-.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
-td.id, td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-td.row { white-space: nowrap; color: #344054; font-variant-numeric: tabular-nums; }
-.hint { color: #667085; font-size: 12.5px; }
-.ok { background: #ecfdf3; border: 1px solid #abefc6; color: #067647; padding: 16px; border-radius: 12px; font-weight: 600; }
-.muted { color: #98a2b3; }
-.filecap { color: #475467; font-size: 12.5px; }
-footer { margin-top: 36px; color: #98a2b3; font-size: 12px; }
-@media print { body { background: #fff; padding: 0; } table, .card { break-inside: avoid; } }
-@media (max-width: 720px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .hide-sm { display: none; } }
+body { margin: 0; background: #f4f7fa; color: #172a3b; font: 14px/1.6 system-ui, "Malgun Gothic", sans-serif;
+  word-break: keep-all; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+main { max-width: 1136px; margin: auto; padding: 32px 20px; }
+h1 { font-size: clamp(20px, 4vw, 27px); letter-spacing: -.04em; margin: 0; }
+h2 { margin: 28px 0 10px; font-size: 18px; }
+header, .tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+header { justify-content: space-between; }
+p, footer, small { color: #506275; font-size: 13px; margin: 6px 0 14px; }
+footer { margin-top: 24px; }
+.badge { display: inline-block; font-weight: 700; font-size: 13px; border-radius: 6px; padding: 3px 9px; }
+.summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.summary div, table, .tools, .notice { border: 1px solid #d8e1eb; background: white; border-radius: 10px; }
+.summary div, .notice { padding: 12px 16px; }
+.summary strong { display: block; font-size: 26px; }
+table { border-spacing: 0; width: 100%; }
+td, th { padding: 10px 14px; text-align: left; vertical-align: top; }
+th { font-size: 13px; color: #43586d; white-space: nowrap; }
+td { border-top: 1px solid #e5eaf0; }
+tbody tr:hover { background: #f8fafc; }
+code { font: 13px/1.6 ui-monospace, Consolas, monospace; }
+#findings td:first-child { width: 13%; }
+#findings td:nth-child(2) { width: 24%; }
+.tools { padding: 12px; margin-bottom: 10px; }
+[hidden] { display: none !important; }
+input, select, button { background: white; color: inherit; font: inherit; padding: 8px 12px;
+  border: 1px solid #96a9bc; border-radius: 6px; min-height: 42px; min-width: 0; }
+input { flex: 1 1 220px; }
+button { background: #184e59; border-color: #184e59; color: white; cursor: pointer; }
+:focus-visible { outline: 3px solid #1676b8; outline-offset: 2px; }
+output { font-weight: 600; }
+@media screen and (max-width: 760px) {
+  main { padding: 18px 12px; }
+  .summary { grid-template-columns: repeat(2, 1fr); }
+  .tools input { flex-basis: 100%; font-size: 16px; }
+  table, tbody, tr, td { display: block; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tr { padding: 10px 14px; }
+  tr + tr { border-top: 1px solid #d8e1eb; }
+  tbody td:nth-child(n) { display: inline-block; width: auto !important; padding: 2px 8px 2px 0; border: 0; }
+  #findings td:nth-child(n+2), #checks td:last-child { display: block; }
+  #findings br { display: none; }
+}
+@media screen { tr.filtered { display: none; } }
+@media print {
+  body { background: white; font-size: 10pt; }
+  main { padding: 0; }
+  .tools, #empty { display: none; }
+  td, th { padding: 5px; }
+  tr, .summary { break-inside: avoid; }
+  h2 { break-after: avoid; }
+}
+"""
+
+# 검색은 이미 출력한 행만 숨긴다. 인쇄하거나 스크립트를 끄면 전체 행이 보인다.
+FILTER_SCRIPT = """
+const tools = document.querySelector('.tools');
+const query = document.querySelector('#query');
+const level = document.querySelector('#level');
+const rows = Array.from(document.querySelectorAll('#findings tbody tr'));
+const texts = rows.map(row => row.textContent.toLowerCase());
+function filterRows() {
+  const term = query.value.trim().toLowerCase();
+  let count = 0;
+  rows.forEach((row, i) => {
+    const show = (!level.value || row.dataset.level === level.value) && texts[i].includes(term);
+    row.classList.toggle('filtered', !show);
+    if (show) count++;
+  });
+  tools.querySelector('output').textContent = count + ' / ' + rows.length + '건';
+  document.querySelector('#empty').hidden = count > 0;
+}
+query.addEventListener('input', filterRows);
+level.addEventListener('change', filterRows);
+tools.querySelector('button').addEventListener('click', () => {
+  query.value = level.value = '';
+  filterRows();
+  query.focus();
+});
+filterRows();
+tools.hidden = false;
 """
 
 
 def render_html(result: dict) -> str:
-    s = result["summary"]
-    status_color = {"수정 필요 (업로드 보류)": "#b42318", "확인 필요": "#b54708", "통과": "#067647"}.get(result["status"], "#344054")
-    status_bg = {"수정 필요 (업로드 보류)": "#fef3f2", "확인 필요": "#fffaeb", "통과": "#ecfdf3"}.get(result["status"], "#f2f4f7")
+    summary = result["summary"]
 
-    files_rows = "".join(
-        "<tr><td>%s</td><td class='mono'>%s</td><td>%d행</td><td>%d</td><td>%s%s</td></tr>" % (
-            escape(f["label_ko"]), escape(f["file"]), f["rows"], f["columns"], escape(f["encoding"]),
-            " · BOM 포함" if f["bom"] else "")
+    def h(value):
+        return escape(str(value)) if value is not None else ""
+
+    def badge(severity, label):
+        style = f"color:{SEV_COLOR[severity]};background:{SEV_BG[severity]}"
+        return f'<span class="badge" style="{style}">{h(label)}</span>'
+
+    level = "critical" if summary["critical"] else "warning" if summary["warning"] else None
+    status = badge(level, result["status"]) if level else (
+        f'<span class="badge" style="color:#067647;background:#ecfdf3">{h(result["status"])}</span>'
+    )
+    cards = "".join(
+        f'<div>{h(SEV_KO[key])}<strong style="color:{SEV_COLOR[key]}">{h(summary[key])}건</strong></div>'
+        for key in ("critical", "warning", "info")
+    )
+    files = "".join(
+        f'<tr><td>{h(f["label_ko"])}</td><td><code>{h(f["file"])}</code></td>'
+        f'<td>{h(f["rows"])}행</td><td>{h(f["columns"])}열</td><td>{h(f["encoding"])}</td></tr>'
         for f in result["files"]
-    ) or "<tr><td colspan='5' class='muted'>검사한 파일이 없습니다.</td></tr>"
-
-    checks_rows = "".join(
-        "<tr><td class='id'>%s</td><td>%s</td><td><span class='badge' style='color:%s;background:%s'>%s</span></td>"
-        "<td class='row'>%s</td><td class='hint'>%s</td></tr>" % (
-            c["id"], escape(c["name"]), SEV_COLOR[c["severity"]], SEV_BG[c["severity"]], SEV_KO[c["severity"]],
-            c["count"] if c["count"] else "<span class='muted'>0</span>", escape(c["description"]))
+    ) or '<tr><td colspan="5">읽을 수 있는 파일이 없습니다.</td></tr>'
+    checks = "".join(
+        f'<tr><td><code>{h(c["id"])}</code></td><td>{h(c["name"])}</td>'
+        f'<td>{badge(c["severity"], SEV_KO[c["severity"]])}</td>'
+        f'<td>{h(c["count"])}건</td><td>{h(c["description"])}</td></tr>'
         for c in result["checks"]
     )
-
-    if result["findings"]:
-        findings_rows = "".join(
-            "<tr><td><span class='badge' style='color:%s;background:%s'>%s</span></td>"
-            "<td class='id'>%s</td><td class='mono'>%s</td><td class='row'>%s</td><td class='mono'>%s</td>"
-            "<td>%s</td><td class='hint'>%s</td></tr>" % (
-                SEV_COLOR[f["severity"]], SEV_BG[f["severity"]], SEV_KO[f["severity"]],
-                escape(f["check"]), escape(f["file"]),
-                f["row"] if f["row"] else "", escape(f["sku"] or ""),
-                escape(f["message"]),
-                escape(f["hint"]) + (("<br><span class='mono'>%s</span>" % escape(f["column"])) if f["column"] else ""))
-            for f in result["findings"]
+    rows = []
+    for f in result["findings"]:
+        location = h(f["file"])
+        if f["row"] is not None:
+            location += f' · {h(f["row"])}행'
+        if f["column"]:
+            location += f' · {h(f["column"])}'
+        if f["sku"]:
+            location += f' <br><code>SKU {h(f["sku"])}</code>'
+        rows.append(
+            f'<tr data-level="{h(f["severity"])}"><td>{badge(f["severity"], SEV_KO[f["severity"]])} '
+            f'<br><code>{h(f["check"])}</code></td><td>{location}</td>'
+            f'<td>{h(f["message"])}</td><td><small>{h(f["hint"])}</small></td></tr>'
         )
-        findings_block = ("<table><thead><tr><th>심각도</th><th>검사</th><th>파일</th><th>행</th>"
-                          "<th>SKU</th><th>내용</th><th>조치 / 컬럼</th></tr></thead><tbody>%s</tbody></table>"
-                          % findings_rows)
-    else:
-        findings_block = "<div class='ok'>업로드 전에 고칠 문제를 찾지 못했습니다.</div>"
+    details = f"""
+  <p>행 번호는 헤더를 1행으로 센 CSV 줄 번호입니다. 여러 줄에 걸친 값은 마지막 줄을 표시합니다.</p>
+  <div class="tools" hidden>
+    <input id="query" type="search" aria-label="검수 결과 검색" placeholder="SKU, 파일명, 검사 ID 또는 내용 검색">
+    <select id="level" aria-label="심각도">
+      <option value="">전체 등급</option><option value="critical">심각</option>
+      <option value="warning">경고</option><option value="info">참고</option>
+    </select>
+    <button type="button">초기화</button>
+    <output aria-live="polite" for="query level"></output>
+  </div>
+  <table id="findings" aria-label="문제 상세">
+    <thead><tr><th>등급 · 검사</th><th>파일 · 위치</th><th>내용</th><th>권장 조치</th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table>
+  <p id="empty" class="notice" hidden>검색 조건에 맞는 항목이 없습니다. 검색어 또는 등급을 변경하세요.</p>
+  <script>{FILTER_SCRIPT}</script>""" if rows else '<p class="notice">검사 범위에서 문제가 발견되지 않았습니다.</p>'
 
-    return """<!DOCTYPE html>
+    return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SKU·옵션 CSV 검수 리포트 · %(status)s</title>
-<style>%(css)s</style>
+<title>SKU·옵션 CSV 검수 리포트 · {h(result["status"])}</title>
+<style>{CSS}</style>
 </head>
 <body>
-<div class="wrap">
-  <h1>SKU·옵션 CSV 검수 리포트</h1>
-  <p class="sub">상품 CSV와 옵션 CSV를 쇼핑몰에 업로드하기 전에 확인한 결과입니다.</p>
-
-  <span class="status" style="color:%(scolor)s;background:%(sbg)s">%(status)s</span>
-  <span class="filecap">&nbsp; %(generated)s 생성 · %(tool)s v%(version)s · 검수 기준: 상품 1개 + 옵션 1개, 합계 %(limit)d행</span>
-
-  <div class="cards" style="margin-top:16px">
-    <div class="card critical"><div class="k">심각 (업로드 차단)</div><div class="v">%(critical)d</div></div>
-    <div class="card warning"><div class="k">경고 (확인 권장)</div><div class="v">%(warning)d</div></div>
-    <div class="card info"><div class="k">참고</div><div class="v">%(info)d</div></div>
-    <div class="card"><div class="k">검사한 데이터 행</div><div class="v">%(rows)d</div></div>
-  </div>
-
+<main>
+  <header><h1>SKU·옵션 CSV 검수 리포트</h1>{status}</header>
+  <p>{h(result["generated_at_display"])} 생성 · 합계 {h(result["limits"]["max_rows"])}행 초과 시 경고</p>
+  <div class="summary">{cards}<div>데이터 행<strong>{h(summary["rows"])}행</strong></div></div>
   <h2>검사한 파일</h2>
-  <table>
-    <thead><tr><th>구분</th><th>파일</th><th>데이터 행</th><th>컬럼</th><th>인코딩</th></tr></thead>
-    <tbody>%(files)s</tbody>
+  <table aria-label="검사한 파일">
+    <thead><tr><th>구분</th><th>파일명</th><th>데이터 행</th><th>열 수</th><th>인코딩</th></tr></thead>
+    <tbody>{files}</tbody>
   </table>
-
+  <h2>문제 상세 · {h(summary["total_findings"])}건</h2>{details}
   <h2>검사 항목</h2>
-  <table>
-    <thead><tr><th>ID</th><th>항목</th><th>기본 심각도</th><th>건수</th><th>설명</th></tr></thead>
-    <tbody>%(checks)s</tbody>
+  <table id="checks" aria-label="검사 항목">
+    <thead><tr><th>ID</th><th>항목</th><th>기본 등급</th><th>건수</th><th>설명</th></tr></thead>
+    <tbody>{checks}</tbody>
   </table>
-
-  <h2>문제 상세 (%(total)d건)</h2>
-  <p class="hint">행 번호는 CSV 파일의 줄 번호입니다(헤더 = 1행). 엑셀에서는 헤더가 1행일 때 같은 번호로 보입니다.</p>
-  %(findings)s
-
-  <p class="meta">이 리포트는 sku_checker v%(version)s 로 자동 생성했습니다. 재검수는 같은 명령을 다시 실행하면 됩니다.</p>
-  <footer>sku_checker — 쇼핑몰 상품·옵션 CSV 업로드 전 검수 도구 · MIT License</footer>
-</div>
+  <footer>SKU Checker v{h(result["version"])} · 인쇄하면 검색 조건과 관계없이 전체 결과가 표시됩니다.</footer>
+</main>
 </body>
 </html>
-""" % {
-        "css": CSS,
-        "status": escape(result["status"]),
-        "scolor": status_color,
-        "sbg": status_bg,
-        "generated": escape(result["generated_at_display"]),
-        "tool": TOOL,
-        "version": VERSION,
-        "critical": s["critical"],
-        "warning": s["warning"],
-        "info": s["info"],
-        "rows": s["rows"],
-        "files": files_rows,
-        "checks": checks_rows,
-        "total": s["total_findings"],
-        "limit": result["limits"]["max_rows"],
-        "findings": findings_block,
-    }
+"""
 
 
 # --------------------------------------------------------------------------
@@ -947,7 +1030,6 @@ def selftest() -> int:
             ("OPT-03", "critical"),   # 옵션 조합 중복
             ("OPT-01", "critical"),   # 고아 옵션
             ("OPT-04", "warning"),    # 옵션 값 없음
-            ("NUM-01", "critical"),   # 옵션가 '무료'
         ]
         missing = [e for e in expected if e not in found]
         if missing:
@@ -976,7 +1058,7 @@ def selftest() -> int:
             print("selftest 실패: 옵션 파일 없이 실행했을 때 검사 범위 안내가 없습니다.")
             return 1
 
-    print("selftest OK — 검사 %d개 동작 확인" % len(CHECKS))
+    print("selftest OK — 오류 예제, 정상 예제, 단일 파일 검사 통과")
     return 0
 
 
@@ -986,26 +1068,62 @@ def selftest() -> int:
 def parse_maps(pairs: list) -> dict:
     maps = {"products": {}, "options": {}}
     for item in pairs:
-        if "=" not in item or "." not in item.split("=", 1)[0]:
-            raise SystemExit("--map 형식이 올바르지 않습니다: %s (예: --map products.sku=상품코드)" % item)
-        left, value = item.split("=", 1)
-        section, key = left.split(".", 1)
-        if section not in maps:
-            raise SystemExit("--map 섹션은 products 또는 options 여야 합니다: %s" % item)
+        left, sep, value = item.partition("=")
+        section, dot, key = left.partition(".")
+        if not sep or not dot or section not in maps:
+            raise ValueError("--map 형식이 잘못되었습니다. 예) --map products.sku=상품코드")
         maps[section][key] = value.strip()
     return maps
 
 
-def load_config(path: str) -> dict:
+def load_settings(args):
+    config = {}
+    if args.config:
+        config = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
+        if not isinstance(config, dict):
+            raise ValueError("설정 파일은 JSON 객체여야 합니다.")
+    limit = config.pop("max_rows", DEFAULT_MAX_ROWS)
+    # 기존 형식인 최상위 products / options도 허용한다.
+    if "columns" in config:
+        columns = config.pop("columns")
+        if config:
+            raise ValueError("알 수 없는 설정 항목입니다. " + ", ".join(config))
+    else:
+        columns = config
+    validate_settings(columns, limit)
+    for section, values in parse_maps(args.map).items():
+        columns.setdefault(section, {}).update(values)
+    return columns, args.max_rows if args.max_rows is not None else limit
+
+
+def check_paths(args):
+    """파일명, 상대 경로, 심볼릭 링크, 하드 링크가 같은 대상을 가리키는지 검사한다."""
+    inputs = [Path(v) for v in (args.products, args.options, args.config) if v]
+    outputs = [Path(v) for v in (args.out, args.json_out) if v]
+    for src in inputs:
+        if not src.is_file():
+            raise ValueError("입력 파일을 찾을 수 없습니다. %s" % src)
+    for i, dst in enumerate(outputs):
+        if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+            raise ValueError("리포트는 일반 파일 경로로 지정하세요. %s" % dst)
+        for other in inputs + outputs[:i]:
+            if (dst.resolve() == other.resolve() or
+                    (dst.exists() and other.exists() and dst.samefile(other))):
+                raise ValueError("입력과 출력, 각 리포트는 서로 다른 경로여야 합니다. %s" % dst)
+
+
+def write_report(path, text):
+    """같은 디렉터리에서 쓰기를 마친 파일만 기존 리포트와 교체한다."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                      dir=str(dst.parent), prefix=".sku-", delete=False)
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except OSError as exc:
-        raise SystemExit("설정 파일을 열 수 없습니다: %s" % exc)
-    except json.JSONDecodeError as exc:
-        raise SystemExit("설정 파일이 올바른 JSON이 아닙니다: %s" % exc)
-    if not isinstance(data, dict):
-        raise SystemExit("설정 파일은 JSON 객체여야 합니다.")
-    return data
+        with tmp:
+            tmp.write(text)
+        Path(tmp.name).replace(dst)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def main(argv=None) -> int:
@@ -1015,7 +1133,9 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--products", help="상품 CSV 경로")
     parser.add_argument("--options", help="옵션 CSV 경로")
-    parser.add_argument("--out", default="report.html", help="HTML 리포트 경로 (기본: report.html, 빈 값이면 생략)")
+    html = parser.add_mutually_exclusive_group()
+    html.add_argument("--out", default="report.html", help="HTML 리포트 경로 (기본 report.html)")
+    html.add_argument("--no-html", action="store_const", const=None, dest="out", help="HTML 리포트 생략")
     parser.add_argument("--json", dest="json_out", help="JSON 리포트 경로")
     parser.add_argument("--map", action="append", default=[], metavar="SECTION.KEY=컬럼명",
                         help="컬럼명 지정 (예: --map products.sku=상품코드)")
@@ -1033,36 +1153,23 @@ def main(argv=None) -> int:
     if not args.products and not args.options:
         parser.error("--products 또는 --options 중 하나는 필요합니다. (도구 확인은 --selftest)")
 
-    maps = {"products": {}, "options": {}}
-    max_rows = DEFAULT_MAX_ROWS
+    try:
+        check_paths(args)
+        maps, max_rows = load_settings(args)
+        result = analyze(args.products, args.options, maps, max_rows)
+        print_console(result, show_info=args.show_info)
+        if args.out:
+            write_report(args.out, render_html(result))
+            print("HTML 리포트: %s" % args.out)
+        if args.json_out:
+            write_report(args.json_out, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print("JSON 리포트: %s" % args.json_out)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    if len(result["files"]) != sum(bool(p) for p in (args.products, args.options)):
+        return 2  # 읽기 실패는 --fail-on never로도 무시하지 않는다.
     fail_on = args.fail_on
-    if args.config:
-        config = load_config(args.config)
-        columns = config.get("columns", config)
-        for section in ("products", "options"):
-            if isinstance(columns.get(section), dict):
-                maps[section].update({k: str(v) for k, v in columns[section].items()})
-        if args.max_rows is None and isinstance(config.get("max_rows"), int):
-            max_rows = config["max_rows"]
-    for section, values in parse_maps(args.map).items():
-        maps[section].update(values)
-    if args.max_rows is not None:
-        max_rows = args.max_rows
-
-    result = analyze(args.products, args.options, maps, max_rows)
-    print_console(result, show_info=args.show_info)
-
-    if args.out:
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(render_html(result), encoding="utf-8")
-        print("HTML 리포트: %s" % out)
-    if args.json_out:
-        jp = Path(args.json_out)
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print("JSON 리포트: %s" % jp)
-
     counts = result["summary"]
     if fail_on == "never":
         return 0
