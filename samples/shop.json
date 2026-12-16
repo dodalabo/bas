@@ -1,0 +1,7 @@
+{
+  "columns": {
+    "products": {"sku": "상품코드", "name": "상품명", "price": "판매가"},
+    "options": {"sku": "상품코드", "option1": "옵션1", "option2": "옵션2"}
+  },
+  "max_rows": 200
+}

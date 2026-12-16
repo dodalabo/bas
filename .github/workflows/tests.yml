@@ -1,0 +1,43 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, "codex/sku-checker-*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, python: "3.8"}
+          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.12"}
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v -b
+      - run: python sku_checker.py --selftest
+      - run: python sku_checker.py --products samples/clean/products.csv --options samples/clean/options.csv --config samples/shop.json --fail-on warning --no-html
+      - name: Install CLI and test it outside the source tree
+        if: matrix.python == '3.14'
+        run: |
+          python -m pip install --no-deps .
+          cd "$RUNNER_TEMP"
+          sku-checker --version
+          sku-checker --selftest

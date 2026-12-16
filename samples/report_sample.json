@@ -1,8 +1,8 @@
 {
   "tool": "sku_checker",
-  "version": "1.0.0",
-  "generated_at": "2026-12-11T05:33:40+09:00",
-  "generated_at_display": "2026-12-11 05:33",
+  "version": "1.1.0",
+  "generated_at": "2026-12-16T22:17:36+09:00",
+  "generated_at_display": "2026-12-16 22:17",
   "status": "수정 필요 (업로드 보류)",
   "summary": {
     "critical": 13,
@@ -23,6 +23,8 @@
       "encoding": "UTF-8 (BOM)",
       "bom": true,
       "rows": 28,
+      "skipped_rows": 0,
+      "incomplete": false,
       "columns": 6,
       "mapping": {
         "상품코드": "상품코드",
@@ -40,6 +42,8 @@
       "encoding": "UTF-8",
       "bom": false,
       "rows": 38,
+      "skipped_rows": 0,
+      "incomplete": false,
       "columns": 5,
       "mapping": {
         "상품코드": "상품코드",
@@ -84,6 +88,13 @@
       "name": "행 수 기준 초과",
       "severity": "warning",
       "description": "상품+옵션 합계가 기준 행 수를 넘는지 확인합니다.",
+      "count": 0
+    },
+    {
+      "id": "ROW-03",
+      "name": "CSV 구조 오류",
+      "severity": "critical",
+      "description": "열 개수가 맞지 않거나 CSV 레코드를 읽지 못한 위치를 찾습니다.",
       "count": 0
     },
     {
