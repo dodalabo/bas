@@ -1,8 +1,8 @@
 {
   "tool": "sku_checker",
-  "version": "1.1.0",
-  "generated_at": "2026-12-16T22:17:36+09:00",
-  "generated_at_display": "2026-12-16 22:17",
+  "version": "1.2.0",
+  "generated_at": "2026-12-16T22:38:26+09:00",
+  "generated_at_display": "2026-12-16 22:38",
   "status": "수정 필요 (업로드 보류)",
   "summary": {
     "critical": 13,
@@ -117,6 +117,13 @@
       "severity": "warning",
       "description": "내부 공백, URL에서 깨지는 특수문자, 과도한 길이를 확인합니다.",
       "count": 1
+    },
+    {
+      "id": "SKU-04",
+      "name": "지수 표기 의심",
+      "severity": "warning",
+      "description": "숫자형 지수 표기로 보이는 상품코드를 찾아 원본 대조를 안내합니다.",
+      "count": 0
     },
     {
       "id": "TXT-01",

@@ -56,6 +56,20 @@ python sku_checker.py --products private/products.csv --options private/options.
 
 **열 이름이 다른 경우** `--map products.price=공급판매가`처럼 지정하거나 [설정 예제](samples/shop.json)를 복사해 `--config private/shop.json`으로 불러오세요. [전체 열 이름과 검사 규칙](docs/reference.md)을 참고하세요.
 
+## 상품 재고와 옵션 재고가 맞는지 확인하기
+
+상품 재고를 옵션별 재고의 합계로 관리할 때만 `--check-stock`을 켜세요. 안전 재고를 따로 두거나 여러 옵션이 재고를 공유한다면 기본 검사만 사용하세요.
+
+```sh
+python sku_checker.py --products samples/clean/products.csv --options samples/stock/options.csv --check-stock --out reports/stock.html --json reports/stock.json
+```
+
+위 예제에서 `BAG-01`의 상품 재고는 12개이고 옵션 재고는 검정 4개, 아이보리 3개입니다. 합계가 7개여서 **상품 파일 2행에 `STK-01` 경고**가 표시됩니다. `CAP-02`는 양쪽 모두 4개여서 경고가 없습니다.
+
+- 재고가 비어 있거나 음수·소수이면 그 상품은 대조에서 제외하고 `STK-02`로 이유를 표시합니다. 0은 실제 재고로 계산합니다.
+- 옵션 조합 중복이나 상품코드 중복으로 이중 집계될 수 있는 상품도 제외합니다. [대조 기준과 JSON 필드](docs/reference.md#재고-대조)를 확인하세요.
+- 경고에도 종료 코드 1을 받으려면 `--fail-on warning`을 추가하세요. Python에서는 `analyze(products_path, options_path, check_stock=True)`로 실행합니다.
+
 ## 자동화와 설치
 
 ```sh
