@@ -24,12 +24,12 @@ import tempfile
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from html import escape
 from pathlib import Path
 
 TOOL = "sku_checker"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_MAX_ROWS = 200
 
 SEV_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -48,6 +48,7 @@ CHECKS = [
     ("SKU-01", "SKU 누락", "critical", "SKU(상품코드)가 비어 있는 행을 찾습니다."),
     ("SKU-02", "SKU 중복", "critical", "같은 SKU가 두 번 이상 나오면 한쪽이 덮어써집니다."),
     ("SKU-03", "SKU 형식", "warning", "내부 공백, URL에서 깨지는 특수문자, 과도한 길이를 확인합니다."),
+    ("SKU-04", "지수 표기 의심", "warning", "숫자형 지수 표기로 보이는 상품코드를 찾아 원본 대조를 안내합니다."),
     ("TXT-01", "문자 정리", "warning", "앞뒤 공백, 전각 문자, 보이지 않는 문자, 줄바꿈을 확인합니다."),
     ("NAME-01", "상품명 누락·중복", "warning", "상품명이 비었거나 같은 이름이 반복되는지 확인합니다."),
     ("NUM-01", "숫자 형식 오류", "critical", "판매가·할인가·재고가 숫자로 읽히지 않는 행을 찾습니다."),
@@ -57,6 +58,8 @@ CHECKS = [
     ("OPT-02", "옵션 없는 상품", "warning", "옵션 행이 하나도 없는 상품을 찾습니다."),
     ("OPT-03", "옵션 조합 중복", "critical", "같은 SKU에서 옵션 조합이 겹치는 행을 찾습니다."),
     ("OPT-04", "옵션 값 공백", "warning", "옵션 값이 비어 있는 행을 찾습니다."),
+    ("STK-01", "재고 합계 불일치", "warning", "상품 재고와 옵션 재고의 합계를 대조합니다."),
+    ("STK-02", "재고 대조 생략", "warning", "재고를 신뢰할 수 없어 비교하지 못한 이유를 알립니다."),
     ("RUN-01", "검사 범위", "info", "상품·옵션 중 지정하지 않은 파일은 검사하지 않습니다."),
 ]
 CHECK_META = {c[0]: {"name": c[1], "severity": c[2], "desc": c[3]} for c in CHECKS}
@@ -118,6 +121,8 @@ NUMERIC_RE = re.compile(r"^-?\d+(\.\d+)?$")
 GROUPED_NUM_RE = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
 SKU_RISKY_RE = re.compile(r"[#%&/?+=<>\"'\[\]{}|\\^`]")
 SKU_SPACE_RE = re.compile(r"\s")
+# 명시적인 지수 부호나 소수점이 있을 때만 경고한다. 1E3 같은 모델명은 유지한다.
+EXPONENT_SKU = re.compile(r"[+-]?(?:[0-9]+\.[0-9]+[Ee][+-]?|[0-9]+[Ee][+-])[0-9]+")
 CURRENCY_CHARS = "원₩$"
 
 
@@ -201,6 +206,18 @@ def detect_delimiter(first_line: str) -> str:
     if counts[";"] > max(counts[","], counts["\t"]):
         best = ";"
     return best
+
+
+def visible_value(raw: str) -> str:
+    """공백·제로폭 문자만 있는 값은 비어 있다. 실제 글자 안의 문자는 보존한다."""
+    return raw.strip() if ZERO_WIDTH_RE.sub("", raw).strip() else ""
+
+
+def check_exponent(sku, file, row, column, report):
+    if EXPONENT_SKU.fullmatch(sku):
+        report.add("SKU-04", "warning", file,
+                   "상품코드 '%s'가 지수 표기처럼 보입니다." % sku, row=row, column=column, sku=sku,
+                   hint="원본 코드와 대조하세요. 스프레드시트에서 코드 열을 텍스트로 지정한 뒤 원본을 다시 불러오세요.")
 
 
 def norm_text(value: str) -> str:
@@ -417,8 +434,8 @@ def check_products(prod: CsvFile, report: Report, sku_index: dict):
 
     for line_no, row in prod.rows:
         raw_sku = cell(row, m.get("sku"))
-        sku = raw_sku.strip()
-        if m.get("sku") and not raw_sku.strip():
+        sku = visible_value(raw_sku)
+        if m.get("sku") and not sku:
             report.add("SKU-01", "critical", f, "상품코드(SKU)가 비어 있습니다.", row=line_no,
                        column=m.get("sku"), hint="모든 상품에 고유 SKU를 넣어야 합니다.")
         elif m.get("sku"):
@@ -427,10 +444,11 @@ def check_products(prod: CsvFile, report: Report, sku_index: dict):
                            row=line_no, column=m.get("sku"), sku=sku,
                            hint="TRIM·정규화 후 저장하세요.")
             if sku:
+                check_exponent(sku, f, line_no, m["sku"], report)
                 fmt_issues = []
                 if SKU_SPACE_RE.search(sku):
                     fmt_issues.append("내부 공백")
-                if SKU_RISKY_RE.search(sku):
+                if SKU_RISKY_RE.search(sku) and not EXPONENT_SKU.fullmatch(sku):
                     fmt_issues.append("URL에서 깨질 수 있는 특수문자(%s)" % "".join(sorted(set(SKU_RISKY_RE.findall(sku)))))
                 if len(sku) > 40:
                     fmt_issues.append("40자 초과(%d자)" % len(sku))
@@ -441,7 +459,7 @@ def check_products(prod: CsvFile, report: Report, sku_index: dict):
 
         raw_name = cell(row, m.get("name"))
         if m.get("name"):
-            if not raw_name.strip():
+            if not visible_value(raw_name):
                 report.add("NAME-01", "critical", f, "상품명이 비어 있습니다.", row=line_no,
                            column=m.get("name"), sku=sku, hint="업로드 시 상품명은 필수입니다.")
             else:
@@ -464,7 +482,7 @@ def check_products(prod: CsvFile, report: Report, sku_index: dict):
                 seen_sku[key] = (line_no, raw_sku)
                 sku_index[key] = (line_no, sku)
 
-        if raw_name.strip():
+        if visible_value(raw_name):
             nkey = norm_text(raw_name)
             if nkey in seen_name:
                 first_line = seen_name[nkey]
@@ -554,12 +572,12 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
     combo_seen = {}
     has_option_rows = Counter()
     column_has_value = Counter()
-    col_state = {}   # (정규화 SKU, 컬럼) -> {"filled": n, "empty": [행번호...], "sku": 표시용}
+    col_state = {}   # (정규화 SKU, 컬럼) -> {"filled": n, "empty": [행번호...]}
     sku_display = {}
 
     for line_no, row in opts.rows:
         raw_sku = cell(row, m.get("sku"))
-        sku = raw_sku.strip()
+        sku = visible_value(raw_sku)
         if m.get("sku") and not sku:
             report.add("SKU-01", "critical", f, "옵션 행에 상품코드(SKU)가 없습니다.", row=line_no,
                        column=m.get("sku"), hint="어느 상품의 옵션인지 지정해야 합니다.")
@@ -568,6 +586,7 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
                 report.add("TXT-01", "warning", f, "옵션 행 상품코드 정리 필요 — %s: %r" % (issue, raw_sku),
                            row=line_no, column=m.get("sku"), sku=sku, hint="TRIM 후 저장하세요.")
         if sku:
+            check_exponent(sku, f, line_no, m["sku"], report)
             has_option_rows[norm_text(sku)] += 1
             if prod is not None and norm_text(sku) not in sku_index:
                 report.add("OPT-01", "critical", f,
@@ -578,17 +597,26 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
         values = []
         for key, col in zip(option_keys, option_cols):
             raw_val = cell(row, col)
-            if raw_val.strip():
+            value = visible_value(raw_val)
+            if value:
                 column_has_value[col] += 1
                 for issue in text_hygiene(raw_val):
                     report.add("TXT-01", "warning", f, "%s 값 정리 필요 — %s: %r" % (LABELS["options"][key], issue, raw_val),
                                row=line_no, column=col, sku=sku, hint="옵션 값 앞뒤 공백을 정리하세요.")
-            values.append(raw_val)
+            values.append(value)
 
-        filled = [v.strip() for v in values if v.strip()]
-        if filled and not values[0].strip():
-            report.add("OPT-04", "warning", f, "첫 번째 옵션 값이 비어 있습니다.", row=line_no,
-                       column=m["option1"], sku=sku, hint="옵션1부터 순서대로 채우세요.")
+        filled = [v for v in values if v]
+        # 뒤에 값이 있을 때만 앞 단계 누락으로 판단한다. 누락된 헤더도 포함한다.
+        last = max((int(key[-1]) for key, val in zip(option_keys, values) if val), default=0)
+        gaps = set()
+        for step in range(1, last):
+            key = "option%d" % step
+            col = m.get(key)
+            if not visible_value(cell(row, col)):
+                gaps.add(col)
+                report.add("OPT-04", "warning", f, "옵션%d 값 없이 다음 옵션이 지정되었습니다." % step,
+                           row=line_no, column=col or LABELS["options"][key], sku=sku,
+                           hint="옵션 열과 값을 1단계부터 순서대로 채우세요.")
         if not filled:
             report.add("OPT-04", "warning", f, "옵션 값이 모두 비어 있습니다.", row=line_no,
                        column=m.get("sku"), sku=sku,
@@ -599,7 +627,7 @@ def check_options(opts: CsvFile, prod: CsvFile | None, report: Report, sku_index
                 state = col_state.setdefault((norm_text(sku), col), {"filled": 0, "empty": []})
                 if val.strip():
                     state["filled"] += 1
-                else:
+                elif col not in gaps:
                     state["empty"].append(line_no)
 
         if sku and filled:
@@ -696,8 +724,94 @@ def validate_settings(maps, max_rows):
                 raise ValueError("잘못된 컬럼 매핑입니다. %s.%s의 키와 컬럼명을 확인하세요." % (section, key))
 
 
-def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -> dict:
+def stock_quantity(raw):
+    """단위 문자나 위치가 잘못된 쉼표가 있으면 합산하지 않는다."""
+    value, issues = parse_number(raw)
+    if value is None or value < 0 or value != value.to_integral_value():
+        return None
+    if any(severity != "info" for severity, *_ in issues):
+        return None
+    return value
+
+
+def reconcile_stock(prod, opts, report):
+    """상품 재고가 옵션 재고 합계인 양식에서만 사용한다. 결측값은 0으로 대체하지 않는다."""
+    summary = {"compared": 0, "mismatched": 0, "skipped": 0, "available": False, "differences": []}
+    names = ", ".join(f.filename for f in (prod, opts) if f)
+    if not all(f and f.ok and not f.incomplete and f.mapping["stock"] for f in (prod, opts)):
+        report.add("STK-02", "warning", names, "두 파일의 재고를 대조할 수 없습니다.",
+                   hint="상품·옵션 파일의 구조 오류를 고치고 상품 재고와 옵션 재고 열을 모두 지정하세요.")
+        return summary
+
+    # 행별 검수에서 이미 발견한 중복과 불완전한 조합을 다시 합산하지 않는다.
+    blocked = {}
+    for issue in report.findings:
+        if issue.sku and issue.check in ("SKU-02", "SKU-04", "OPT-03", "OPT-04"):
+            blocked.setdefault(norm_text(issue.sku), issue.check)
+
+    products = {}
+    for line, row in prod.rows:
+        sku = visible_value(cell(row, prod.mapping["sku"]))
+        if sku:
+            products.setdefault(norm_text(sku), (line, sku, row))
+
+    totals = {}
+    # Decimal 기본 정밀도(28자리)보다 큰 정수도 합산 중 반올림되지 않게 한다.
+    with localcontext() as context:
+        context.prec = csv.field_size_limit() + len(str(len(opts.rows))) + 1
+        for line, row in opts.rows:
+            key = norm_text(visible_value(cell(row, opts.mapping["sku"])))
+            if key not in products:
+                continue
+            totals.setdefault(key, Decimal(0))
+            value = stock_quantity(cell(row, opts.mapping["stock"]))
+            if value is None:
+                blocked.setdefault(key, "옵션 %d행 재고 확인 필요" % line)
+            else:
+                totals[key] += value
+
+    if not totals:
+        report.add("STK-02", "warning", names, "재고를 대조할 공통 상품코드가 없습니다.",
+                   hint="두 파일에서 같은 상품코드를 쓰는지 확인하세요.")
+        return summary
+
+    summary["available"] = True
+    col = prod.mapping["stock"]
+    for key, total in totals.items():
+        line, sku, row = products[key]
+        quantity = stock_quantity(cell(row, col))
+        if quantity is None or key in blocked:
+            summary["skipped"] += 1
+            report.add("STK-02", "warning", prod.filename,
+                       "재고 대조 생략 — %s." % blocked.get(key, "상품 재고 확인 필요"),
+                       row=line, column=col, sku=sku,
+                       hint="코드와 옵션 조합을 확인하고 재고를 0 이상의 정수로 입력하세요.")
+            continue
+        summary["compared"] += 1
+        if total != quantity:
+            summary["mismatched"] += 1
+            # 긴 정수도 JSON 소비자의 숫자 정밀도에 영향받지 않도록 문자열로 반환한다.
+            summary["differences"].append({
+                "sku": sku, "product_row": line, "product_stock": fmt_num(quantity),
+                "option_stock_sum": fmt_num(total),
+            })
+            report.add("STK-01", "warning", prod.filename,
+                       "상품 재고 %s개와 옵션 재고 합계 %s개가 다릅니다." % (fmt_num(quantity), fmt_num(total)),
+                       row=line, column=col, sku=sku,
+                       hint="같은 시점의 재고인지 확인하고 누락되거나 잘못 입력한 옵션을 점검하세요.")
+    return summary
+
+
+def stock_caption(summary):
+    if not summary["available"]:
+        return "재고 대조 불가 · STK-02의 사유를 확인하세요."
+    return "공통 SKU 재고 대조 · 비교 %(compared)d개 · 불일치 %(mismatched)d개 · 생략 %(skipped)d개" % summary
+
+
+def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS, *, check_stock=False) -> dict:
     """상품 또는 옵션 CSV를 읽고 JSON으로 직렬화할 수 있는 결과를 반환한다."""
+    if not isinstance(check_stock, bool):
+        raise ValueError("check_stock에는 True 또는 False를 지정하세요.")
     if not products_path and not options_path:
         raise ValueError("상품 또는 옵션 파일을 하나 이상 지정하세요.")
     maps = {} if maps is None else maps
@@ -718,6 +832,7 @@ def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -
                    "옵션 검사를 생략했습니다.",
                    hint="옵션을 검사하려면 --options 로 올바른 옵션 CSV를 지정하세요.")
 
+    stock_summary = reconcile_stock(prod, opts, report) if check_stock else None
     total_rows = sum(len(f.rows) + f.skipped for f in report.files)
     if total_rows > max_rows:
         report.add("ROW-02", "warning", ", ".join(f.filename for f in report.files),
@@ -756,6 +871,7 @@ def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -
             "files": len(report.files),
         },
         "limits": {"max_rows": max_rows},
+        **({"stock_check": stock_summary} if check_stock else {}),
         "files": [
             OrderedDict([
                 ("label", f.label),
@@ -776,7 +892,7 @@ def analyze(products_path, options_path, maps=None, max_rows=DEFAULT_MAX_ROWS) -
                 ("severity", CHECK_META[cid]["severity"]),
                 ("description", CHECK_META[cid]["desc"]),
                 ("count", check_counts.get(cid, 0)),
-            ]) for cid, *_ in CHECKS
+            ]) for cid, *_ in CHECKS if check_stock or not cid.startswith("STK-")
         ],
         "findings": [f.to_dict() for f in report.findings],
     }
@@ -793,6 +909,8 @@ def print_console(result: dict, show_info: bool = False):
     print("=" * 68)
     for f in result["files"]:
         print(" %s: %s (%d행, %s)" % (f["label_ko"], f["file"], f["rows"], f["encoding"]))
+    if "stock_check" in result:
+        print(" " + stock_caption(result["stock_check"]))
     print(" 합계: 심각 %d · 경고 %d · 참고 %d  (총 %d건 / %d행)" % (
         s["critical"], s["warning"], s["info"], s["total_findings"], s["rows"]))
     print("-" * 68)
@@ -911,6 +1029,9 @@ def render_html(result: dict) -> str:
     status = badge(level, result["status"]) if level else (
         f'<span class="badge" style="color:#067647;background:#ecfdf3">{h(result["status"])}</span>'
     )
+    stock = ""
+    if "stock_check" in result:
+        stock = '<p class="notice">' + h(stock_caption(result["stock_check"])) + '</p>'
     cards = "".join(
         f'<div>{h(SEV_KO[key])}<strong style="color:{SEV_COLOR[key]}">{h(summary[key])}건</strong></div>'
         for key in ("critical", "warning", "info")
@@ -971,7 +1092,7 @@ def render_html(result: dict) -> str:
   <header><h1>SKU·옵션 CSV 검수 리포트</h1>{status}</header>
   <p>{h(result["generated_at_display"])} 생성 · 합계 {h(result["limits"]["max_rows"])}행 초과 시 경고</p>
   <div class="summary">{cards}<div>데이터 행<strong>{h(summary["rows"])}행</strong></div></div>
-  <h2>검사한 파일</h2>
+  {stock}<h2>검사한 파일</h2>
   <table aria-label="검사한 파일">
     <thead><tr><th>구분</th><th>파일명</th><th>데이터 행</th><th>열 수</th><th>인코딩</th></tr></thead>
     <tbody>{files}</tbody>
@@ -1143,6 +1264,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-rows", type=int, default=None, help="행 수 기준 (기본 200)")
     parser.add_argument("--fail-on", choices=["critical", "warning", "never"], default="critical",
                         help="이 심각도 이상이면 종료 코드 1 (기본 critical)")
+    parser.add_argument("--check-stock", action="store_true", help="상품 재고와 옵션 재고 합계 대조")
     parser.add_argument("--show-info", action="store_true", help="콘솔에 참고 항목도 출력")
     parser.add_argument("--selftest", action="store_true", help="내장 검사로 도구 자체를 검증")
     parser.add_argument("--version", action="version", version="%(prog)s " + VERSION)
@@ -1156,7 +1278,7 @@ def main(argv=None) -> int:
     try:
         check_paths(args)
         maps, max_rows = load_settings(args)
-        result = analyze(args.products, args.options, maps, max_rows)
+        result = analyze(args.products, args.options, maps, max_rows, check_stock=args.check_stock)
         print_console(result, show_info=args.show_info)
         if args.out:
             write_report(args.out, render_html(result))

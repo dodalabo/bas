@@ -33,6 +33,20 @@ Expect 13 critical findings, 12 warnings and 3 informational findings across 66 
 
 Reports may contain business data. Keep real inputs under `private/` and outputs under `reports/`. Only share synthetic examples. The tool reads files into memory and does not enforce marketplace-specific upload policies.
 
+## Optional stock reconciliation
+
+Use `--check-stock` only if product inventory equals the sum of all option quantities for that SKU. Leave it off for shared inventory pools or separate safety stock.
+
+```sh
+python sku_checker.py --products samples/clean/products.csv --options samples/stock/options.csv --check-stock --out reports/stock.html --json reports/stock.json
+```
+
+Two SKUs are compared. `BAG-01` has 12 units on the product row, but its options add up to 7. `STK-01` marks the mismatch. `STK-02` explains why a comparison was skipped, for example because of an ambiguous option combination or missing quantity. Zero is a valid quantity. Both rules are warnings. Add `--fail-on warning` for a nonzero status on warnings.
+
+With `check_stock=True` in Python, the result includes `stock_check`. Its `differences` array preserves the product row, SKU and both counts as exact decimal strings. The `compared` counter includes mismatches. `skipped` counts shared SKUs excluded individually. `available=false` indicates that the overall comparison could not run.
+
+A separate default warning, `SKU-04`, flags possible spreadsheet conversion such as `1.23E+12` without rewriting the identifier. Short model names like `1E3` remain unchanged.
+
 ## Verify
 
 ```sh
