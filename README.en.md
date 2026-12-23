@@ -25,6 +25,7 @@ Expect 13 critical findings, 12 warnings and 3 informational findings across 66 
 ## Input and automation
 
 - Use UTF-8 with or without a BOM, or CP949. The header determines the delimiter (comma, tab or semicolon).
+- In prices and stock quantities, use commas only for thousands and a period for decimals. In comma-delimited CSV, quote grouped values such as `"12,900"`. Malformed grouping such as `"12,90"` raises a critical `NUM-01` finding and is excluded from numeric comparisons.
 - Products require `sku,name,price`. Optional columns include `discount_price,stock,category`. Options require `sku,option1` and may include `option2,option3,price_add,stock`. Korean headers and common aliases are recognized.
 - Use `--map products.price=unit_price` or adapt [shop.json](samples/shop.json). Explicit mappings take priority and must match the header. The first row is the header. A multiline record is identified by its last physical line.
 - Run either file independently or pass both to check references. Fix structural errors before relying on cross-file checks. `files[].incomplete` flags partial checks. `skipped_rows` counts records skipped for mismatched column counts.
