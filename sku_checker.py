@@ -271,16 +271,11 @@ def parse_number(raw: str):
         issues.append(("warning", "가격에 통화·단위 문자(%s)가 들어 있습니다." % "".join(currency),
                        "숫자만 남기세요(예: 12900)."))
     if "," in s:
-        if GROUPED_NUM_RE.match(s):
-            s = s.replace(",", "")
-            issues.append(("info", "천 단위 쉼표가 들어 있습니다.", "대부분의 업로드 양식은 숫자만 받습니다. 쉼표를 빼세요."))
-        else:
-            broken = s.replace(",", "")
-            if NUMERIC_RE.match(broken):
-                s = broken
-                issues.append(("warning", "쉼표 위치가 올바르지 않습니다(예: 1,2,3).", "쉼표를 빼고 123처럼 입력하세요."))
-            else:
-                return None, issues + [("critical", "숫자가 아닌 값입니다: '%s'" % raw.strip(), "숫자만 입력하세요.")]
+        if not GROUPED_NUM_RE.fullmatch(s):
+            return None, issues + [("critical", "천 단위 쉼표 형식이 올바르지 않습니다: '%s'" % raw.strip(),
+                                   "원본 수치를 확인하세요. 쉼표는 천 단위로만 쓰고 소수점은 점(.)으로 입력하세요.")]
+        s = s.replace(",", "")
+        issues.append(("info", "천 단위 쉼표가 들어 있습니다.", "대부분의 업로드 양식은 숫자만 받습니다. 쉼표를 빼세요."))
     if not NUMERIC_RE.match(s):
         return None, issues + [("critical", "숫자가 아닌 값입니다: '%s'" % raw.strip(), "숫자만 입력하세요.")]
     try:

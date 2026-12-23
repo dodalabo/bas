@@ -41,6 +41,40 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(data["summary"][severity], count)
             self.assertEqual(sum(f["severity"] == severity for f in data["findings"]), count)
 
+    def test_bad_grouping_blocks_upload_without_inventing_a_price(self):
+        (self.work / "p.csv").write_text(
+            '상품코드,상품명,판매가,할인가\nA,가방,"12,90",1500\nB,모자,1000,"1,29,00"\n',
+            encoding="utf-8",
+        )
+        self.cli("--products", "p.csv", "--json", "report.json", expected=1)
+        findings = self.report()["findings"]
+        errors = [(f["check"], f["row"], f["column"]) for f in findings if f["severity"] == "critical"]
+        self.assertEqual(errors, [("NUM-01", 2, "판매가"), ("NUM-01", 3, "할인가")])
+        self.assertFalse(any(f["check"] == "NUM-02" for f in findings))
+
+    def test_bad_grouping_in_option_price_and_stock(self):
+        (self.work / "o.csv").write_text(
+            "상품코드;옵션1;옵션가;옵션재고\nA;검정;1,,000;2,0\n", encoding="utf-8"
+        )
+        self.cli("--options", "o.csv", "--json", "report.json", expected=1)
+        errors = [f for f in self.report()["findings"] if f["severity"] == "critical"]
+        self.assertEqual({(f["check"], f["column"]) for f in errors},
+                         {("NUM-01", "옵션가"), ("NUM-01", "옵션재고")})
+
+    def test_valid_grouping_still_allows_stock_comparison(self):
+        (self.work / "p.csv").write_text(
+            '상품코드,상품명,판매가,재고수량\nA,책상,"1,200,000","1,200"\n', encoding="utf-8"
+        )
+        (self.work / "o.csv").write_text(
+            '상품코드,옵션1,옵션가,옵션재고\nA,검정,"-1,000",1200\n', encoding="utf-8"
+        )
+        self.cli("--products", "p.csv", "--options", "o.csv", "--check-stock",
+                 "--fail-on", "warning", "--json", "report.json")
+        data = self.report()
+        self.assertEqual(data["status"], "통과")
+        self.assertEqual(data["stock_check"]["compared"], 1)
+        self.assertEqual(data["stock_check"]["mismatched"], 0)
+
     def test_no_input_is_usage_error_even_with_fail_on_never(self):
         self.cli("--fail-on", "never", expected=2)
         self.assertFalse((self.work / "report.html").exists())
