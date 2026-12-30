@@ -528,6 +528,10 @@ def check_price_fields(prod, row, line_no, sku, report, f, m):
                 report.add(check, sev, f, "할인가: %s" % msg, row=line_no,
                            column=m.get("discount_price"), sku=sku, hint=hint)
             if disc is not None:
+                if disc != disc.to_integral_value():
+                    report.add("NUM-01", "warning", f, "할인가에 소수점이 있습니다: %s" % fmt_num(disc),
+                               row=line_no, column=m["discount_price"], sku=sku,
+                               hint="원화는 정수로 입력하세요.")
                 if disc <= 0:
                     report.add("NUM-03", "warning", f, "할인가가 %s원입니다." % fmt_num(disc), row=line_no,
                                column=m.get("discount_price"), sku=sku,
