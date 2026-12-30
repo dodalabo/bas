@@ -91,6 +91,29 @@ class ValidationTests(unittest.TestCase):
         result = checker.analyze(self.p, None)
         self.assertIn(number, result["findings"][0]["message"])
 
+    def test_fractional_discount_warns_and_respects_fail_on(self):
+        self.p.write_text("상품코드,상품명,판매가,할인가\nA,가방,1000,999.5\n", encoding="utf-8")
+        result = checker.analyze(self.p, self.o)
+        self.assertEqual([(f["check"], f["severity"], f["row"], f["column"], f["sku"])
+                          for f in result["findings"]], [("NUM-01", "warning", 2, "할인가", "A")])
+        args = ["--products", str(self.p), "--options", str(self.o), "--no-html"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(checker.main(args), 0)
+            self.assertEqual(checker.main(args + ["--fail-on", "warning"]), 1)
+            self.assertEqual(checker.main(args + ["--fail-on", "never"]), 0)
+
+    def test_integer_and_empty_discounts_pass(self):
+        self.p.write_text("상품코드,상품명,판매가,할인가\nA,가방,1000,999.00\n"
+                          "B,모자,1200,900\nC,신발,3000,\n", encoding="utf-8")
+        self.assertEqual(checker.analyze(self.p, None)["status"], "통과")
+
+    def test_fractional_discount_preserves_exact_price_comparison(self):
+        self.p.write_text("상품코드,상품명,판매가,할인판매가\nA,가방,1000,1000.01\n", encoding="utf-8")
+        issues = checker.analyze(self.p, self.o)["findings"]
+        self.assertEqual({(f["check"], f["severity"], f["column"]) for f in issues
+                          if f["severity"] != "info"},
+                         {("NUM-01", "warning", "할인판매가"), ("NUM-02", "critical", "할인판매가")})
+
     def test_first_option_and_fractional_stock(self):
         self.o.write_text("상품코드,옵션1,옵션2,옵션재고\nA,,대,0.5\n", encoding="utf-8")
         issues = checker.analyze(self.p, self.o)["findings"]
